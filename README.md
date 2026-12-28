@@ -35,7 +35,7 @@ If `logixa_logger` helps your project, please give the package a **like on pub.d
 
 - **Like on pub.dev**: [pub.dev/packages/logixa_logger](https://pub.dev/packages/logixa_logger)
 - **Comments, issues or ideas**: [github.com/Mostafa-Falcon/logixa_logger/issues](https://github.com/Mostafa-Falcon/logixa_logger/issues)
-- **Contact the team**: [logixa-lx.vercel.app](https://logixa-lx.vercel.app/)
+- **Contact the team**: [logixa-ds.vercel.app](https://logixa-ds.vercel.app/)
 
 Feedback is always welcome — report a bug, request a feature, or tell us how you use the package.
 
