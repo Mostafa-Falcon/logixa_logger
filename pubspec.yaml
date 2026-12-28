@@ -1,0 +1,26 @@
+name: logixa_logger
+version: 1.0.0
+license: MIT
+homepage: https://logixa-lx.vercel.app/
+documentation: https://logixa-lx.vercel.app/
+issue_tracker: https://github.com/Mostafa-Falcon/logixa_logger/issues
+repository: https://github.com/Mostafa-Falcon/logixa_logger
+description: >-
+  Structured, non-blocking, privacy-redacting logging library for Dart and
+  Flutter with ring-buffer, rotating file, and batch remote telemetry sinks.
+topics:
+  - logging
+  - observability
+  - diagnostics
+  - redaction
+  - telemetry
+
+environment:
+  sdk: ^3.13.0
+
+dependencies:
+  meta: ^1.12.0
+
+dev_dependencies:
+  test: ^1.25.0
+  very_good_analysis: ^8.0.0
