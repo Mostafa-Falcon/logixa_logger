@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.2.1
+
+- **`AsyncBufferedLogSink` flush/close lifecycle (P0).** `flush()` no longer
+  returns early when another drain is in flight. Every concurrent caller now
+  joins the same shared future, so `close()` waits for the timer-driven flush
+  to finish before closing the delegate. Previously a second `flush()` from
+  `close()` returned immediately while the first write was still awaiting the
+  delegate, which could lose buffered records or write into a closed sink.
+- **Bounded buffer on failed batches.** When a delegate write fails, the
+  restored records are trimmed to `maxBufferSize` (oldest evicted first and
+  counted in `droppedCount`), so records that arrive during a failing write
+  can no longer grow the buffer past its configured limit.
+- Added 5 lifecycle tests in `test/pipeline_integrity_test.dart`: close waits
+  for an in-flight flush, concurrent flushes join one operation, records left
+  after close are drained, a failing delegate keeps the buffer bounded, and a
+  failed batch is restored in order ahead of newer records.
+- Total suite: 53/53 passing, `dart analyze --fatal-infos` clean.
+
 ## 1.2.0
 
 - **Batch buffer integrity (`BatchRemoteLogSink`, P1-3).** `_drain()` now

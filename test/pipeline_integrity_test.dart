@@ -288,4 +288,184 @@ void main() {
       expect(pipeline.queuedCount, 0);
     });
   });
+
+  group('AsyncBufferedLogSink flush/close lifecycle', () {
+    test('close waits for an in-flight flush before closing the delegate', () async {
+      final delegate = _GatedDelegateSink();
+      final sink = AsyncBufferedLogSink(
+        delegate,
+        maxBufferSize: 8,
+        flushInterval: const Duration(milliseconds: 10),
+      );
+
+      // Two records queued before the first timer tick fires.
+      final batch = <LogRecord>[_record('a'), _record('b')];
+      for (final record in batch) {
+        sink.write(record);
+      }
+      // The timer-driven flush starts and blocks on the delegate.
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+      expect(delegate.writes, isEmpty);
+
+      // close() must join the in-flight flush instead of closing underneath it.
+      var closed = false;
+      final closing = sink.close().whenComplete(() => closed = true);
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      expect(closed, isFalse, reason: 'close must not finish before the flush');
+      expect(delegate.closed, isFalse);
+
+      delegate.release();
+      await closing;
+
+      expect(delegate.writes.map((r) => r.message).toList(), ['a', 'b']);
+      expect(delegate.closed, isTrue);
+      expect(sink.bufferedCount, 0);
+      expect(sink.droppedCount, 0);
+    });
+
+    test(
+      'concurrent flush callers join the same in-flight operation',
+      () async {
+        final delegate = _GatedDelegateSink();
+        final sink = AsyncBufferedLogSink(
+          delegate,
+          maxBufferSize: 8,
+          flushInterval: Duration.zero,
+        );
+
+        // Single record; the second flush() below must join the first.
+        final record = _record('x');
+        sink.write(record);
+        final first = sink.flush();
+        final second = sink.flush();
+        delegate.release();
+        await Future.wait(<Future<void>>[first, second]);
+
+        // The delegate saw the record exactly once: no duplicate drain.
+        expect(delegate.writes.map((r) => r.message).toList(), ['x']);
+        expect(sink.writtenCount, 1);
+      },
+    );
+
+    test('flush after close still drains remaining records', () async {
+      final delegate = _GatedDelegateSink()..release();
+      final sink = AsyncBufferedLogSink(delegate, flushInterval: Duration.zero);
+
+      final record = _record('last');
+      sink.write(record);
+      await sink.close();
+
+      expect(delegate.writes.map((r) => r.message).toList(), ['last']);
+      expect(delegate.closed, isTrue);
+      // Writing after close is a no-op.
+      sink.write(_record('ignored'));
+      expect(sink.bufferedCount, 0);
+    });
+
+    test('a failing delegate keeps the buffer within maxBufferSize', () async {
+      final delegate = _FailingDelegateSink();
+      final sink = AsyncBufferedLogSink(
+        delegate,
+        maxBufferSize: 4,
+        flushInterval: Duration.zero,
+      );
+
+      // First flush fails on the first record; everything is restored.
+      for (var i = 1; i <= 4; i++) {
+        sink.write(_record('r$i'));
+      }
+      await sink.flush();
+      expect(sink.bufferedCount, 4);
+      expect(sink.droppedCount, 0);
+
+      // More records arrive while the buffer is full; capacity must hold.
+      for (var i = 5; i <= 7; i++) {
+        sink.write(_record('r$i'));
+      }
+      expect(sink.bufferedCount, 4);
+      expect(sink.droppedCount, 3);
+    });
+
+    test('failed batch is restored in order ahead of newer records', () async {
+      final delegate = _FailingDelegateSink(failAfter: 1);
+      final sink = AsyncBufferedLogSink(
+        delegate,
+        maxBufferSize: 10,
+        flushInterval: Duration.zero,
+      );
+
+      for (final message in const <String>['r1', 'r2', 'r3']) {
+        sink.write(_record(message));
+      }
+      await sink.flush();
+
+      // r1 was written, r2/r3 restored at the front; a new record appends.
+      expect(delegate.writes.map((r) => r.message).toList(), ['r1']);
+      expect(sink.bufferedCount, 2);
+      sink.write(_record('r4'));
+      expect(sink.bufferedCount, 3);
+
+      delegate.recover();
+      await sink.flush();
+      expect(delegate.writes.map((r) => r.message).toList(), [
+        'r1',
+        'r2',
+        'r3',
+        'r4',
+      ]);
+      expect(sink.bufferedCount, 0);
+    });
+  });
+}
+
+/// Delegate that blocks every write until [release] is called, so tests can
+/// observe what happens while a flush is in flight.
+class _GatedDelegateSink implements LogSink {
+  final Completer<void> _gate = Completer<void>();
+  final List<LogRecord> writes = <LogRecord>[];
+  bool closed = false;
+
+  void release() {
+    if (!_gate.isCompleted) _gate.complete();
+  }
+
+  @override
+  Future<void> write(LogRecord record) async {
+    await _gate.future;
+    writes.add(record);
+  }
+
+  @override
+  Future<void> flush() async {}
+
+  @override
+  Future<void> close() async {
+    closed = true;
+  }
+}
+
+/// Delegate that fails writes after [failAfter] successful records until
+/// [recover] is called.
+class _FailingDelegateSink implements LogSink {
+  _FailingDelegateSink({this.failAfter = 0});
+
+  final int failAfter;
+  final List<LogRecord> writes = <LogRecord>[];
+  bool _recovered = false;
+
+  void recover() => _recovered = true;
+
+  @override
+  Future<void> write(LogRecord record) async {
+    if (!_recovered && writes.length >= failAfter) {
+      throw StateError('delegate down');
+    }
+    writes.add(record);
+  }
+
+  @override
+  Future<void> flush() async {}
+
+  @override
+  Future<void> close() async {}
 }
