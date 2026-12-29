@@ -359,4 +359,191 @@ void main() {
       expect(files.any((name) => name == 'app.log.3'), isFalse);
     });
   });
+
+  group('LxTelemetryBridge', () {
+    test('forwards structured events with level filtering', () async {
+      final memory = MemoryLogSink(capacity: 20);
+      final pipeline = LogPipeline(sinks: [memory]);
+      addTearDown(pipeline.dispose);
+      LxTelemetryBridge(pipeline.module('sync'))
+        ..emit('LxDBSync.syncStarted')
+        ..emit(
+          'LxDBSync.syncFailed',
+          level: LogLevel.error,
+          context: const <String, Object?>{'tableName': 'notes'},
+          error: StateError('boom'),
+        )
+        // Debug records are below the bridge's minLevel and must be skipped.
+        ..emit('LxDBSync.tableSyncStarted', level: LogLevel.debug);
+
+      await pipeline.flush();
+
+      expect(memory.records, hasLength(2));
+      expect(memory.records.first.module, 'sync');
+      expect(memory.records.first.message, 'LxDBSync.syncStarted');
+      expect(memory.records.last.level, LogLevel.error);
+      expect(memory.records.last.context['tableName'], 'notes');
+      // The redactor converts error objects into their string form.
+      expect(memory.records.last.error.toString(), contains('boom'));
+    });
+
+    test('record() respects minLevel and preserves correlation id', () async {
+      final memory = MemoryLogSink(capacity: 20);
+      final pipeline = LogPipeline(sinks: [memory]);
+      addTearDown(pipeline.dispose);
+      final bridge = LxTelemetryBridge(
+        pipeline.module('state'),
+        minLevel: LogLevel.warn,
+      );
+      final ignored = LogRecord(
+        timestamp: DateTime.utc(2026),
+        level: LogLevel.info,
+        module: 'state',
+        message: 'ignored',
+      );
+      final kept = LogRecord(
+        timestamp: DateTime.utc(2026),
+        level: LogLevel.warn,
+        module: 'state',
+        message: 'kept',
+        correlationId: 'req-1',
+      );
+
+      bridge
+        ..record(ignored)
+        ..record(kept);
+
+      await pipeline.flush();
+
+      expect(memory.records, hasLength(1));
+      expect(memory.records.single.message, 'kept');
+      expect(memory.records.single.correlationId, 'req-1');
+    });
+  });
+
+  group('bounded retention under load', () {
+    test(
+      'MemoryLogSink evicts oldest records and never grows past capacity',
+      () {
+        final sink = MemoryLogSink(capacity: 64);
+        addTearDown(sink.close);
+
+        for (var i = 0; i < 10000; i++) {
+          sink.write(
+            LogRecord(
+              timestamp: DateTime.utc(2026),
+              level: LogLevel.info,
+              module: 'stress',
+              message: 'record-$i',
+            ),
+          );
+        }
+
+        expect(sink.records, hasLength(64));
+        // Oldest entries were evicted; the newest record is still retained.
+        expect(sink.records.first.message, 'record-9936');
+        expect(sink.records.last.message, 'record-9999');
+      },
+    );
+
+    test('MultiLogSink fans out without retaining records itself', () async {
+      final first = MemoryLogSink(capacity: 16);
+      final second = MemoryLogSink(capacity: 8);
+      final fanOut = MultiLogSink(<LogSink>[first, second]);
+      addTearDown(fanOut.close);
+
+      for (var i = 0; i < 5000; i++) {
+        fanOut.write(
+          LogRecord(
+            timestamp: DateTime.utc(2026),
+            level: LogLevel.warn,
+            module: 'stress',
+            message: 'fan-$i',
+          ),
+        );
+      }
+
+      expect(first.records, hasLength(16));
+      expect(second.records, hasLength(8));
+      expect(first.records.last.message, 'fan-4999');
+      expect(second.records.last.message, 'fan-4999');
+    });
+
+    test(
+      'LogPipeline stays bounded when flooded faster than it drains',
+      () async {
+        final memory = MemoryLogSink(capacity: 32);
+        final pipeline = LogPipeline(
+          sinks: [memory],
+          minLevel: LogLevel.trace,
+          maxQueueSize: 128,
+        );
+        addTearDown(pipeline.dispose);
+        final logger = pipeline.module('stress');
+
+        // Submit synchronously in one turn: the microtask drain cannot run yet,
+        // so overflow must evict the oldest queued records.
+        for (var i = 0; i < 1000; i++) {
+          logger.info('flood-$i');
+        }
+
+        expect(pipeline.queuedCount, lessThanOrEqualTo(128));
+        expect(pipeline.droppedCount, greaterThan(0));
+
+        await pipeline.flush();
+
+        expect(pipeline.queuedCount, 0);
+        expect(pipeline.stats.accepted, 1000);
+        expect(pipeline.stats.dropped, pipeline.droppedCount);
+        expect(memory.records, hasLength(32));
+      },
+    );
+
+    test('LogPipeline drops nothing once drained between batches', () async {
+      final memory = MemoryLogSink(capacity: 1024);
+      final pipeline = LogPipeline(
+        sinks: [memory],
+        minLevel: LogLevel.trace,
+        maxQueueSize: 64,
+      );
+      addTearDown(pipeline.dispose);
+      final logger = pipeline.module('stress');
+
+      for (var batch = 0; batch < 50; batch++) {
+        for (var i = 0; i < 40; i++) {
+          logger.info('batch-$batch-$i');
+        }
+        await pipeline.flush();
+      }
+
+      expect(pipeline.droppedCount, 0);
+      expect(pipeline.queuedCount, 0);
+      expect(memory.records, hasLength(1024));
+      expect(memory.records.last.message, 'batch-49-39');
+    });
+
+    test('BatchRemoteLogSink keeps its offline buffer bounded', () async {
+      final sink = BatchRemoteLogSink(
+        uploader: (_) async => throw StateError('offline'),
+        batchSize: 10,
+        maxBufferSize: 50,
+        flushInterval: Duration.zero,
+      );
+      addTearDown(sink.close);
+
+      for (var i = 0; i < 1000; i++) {
+        sink.write(
+          LogRecord(
+            timestamp: DateTime.utc(2026),
+            level: LogLevel.error,
+            module: 'stress',
+            message: 'offline-$i',
+          ),
+        );
+      }
+
+      await sink.flush();
+      expect(sink.bufferedCount, lessThanOrEqualTo(50));
+    });
+  });
 }

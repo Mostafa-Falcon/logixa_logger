@@ -1,7 +1,25 @@
 # logixa_logger
 
+<!-- LOGIXA:BADGES -->
+[![pub.dev](https://img.shields.io/pub/v/logixa_logger.svg)](https://pub.dev/packages/logixa_logger)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Dart](https://img.shields.io/badge/Dart-%5E3.13.0-0175C2?logo=dart)](https://dart.dev)
+[![Logixa Digital Systems](https://img.shields.io/badge/Logixa-Digital%20Systems-111827?logo=github)](https://logixa-ds.vercel.app/)
+<!-- /LOGIXA:BADGES -->
+
 Structured, non-blocking, privacy-redacting logging library for Dart and Flutter
 by **Logixa Digital Systems**.
+
+## Installation
+
+```yaml
+dependencies:
+  logixa_logger: ^1.1.1
+```
+
+```dart
+import 'package:logixa_logger/logixa_logger.dart';
+```
 
 ## Features
 
@@ -54,15 +72,58 @@ final sink = MultiLogSink.leveled([
 ], onError: (failure, _, _) => debugPrint(failure.toString()));
 ```
 
-### Zone-based correlation
+### Batched remote telemetry (`BatchRemoteLogSink`)
+
+`BatchRemoteLogSink` buffers records in memory and flushes them to your
+endpoint in batches — useful when the device is offline, because the buffer
+absorbs records until connectivity returns.
 
 ```dart
+// Imports assumed: dart:convert, package:http/http.dart as http.
+final remote = BatchRemoteLogSink(
+  uploader: (batch) async {
+    // `batch` holds up to `batchSize` redacted records.
+    await http.post(
+      Uri.parse('https://telemetry.example.com/logs'),
+      body: jsonEncode(batch.map((r) => r.toJson()).toList()),
+    );
+  },
+  batchSize: 25,
+  maxBufferSize: 500,
+  flushInterval: const Duration(seconds: 10),
+);
+
+final pipeline = LogPipeline(sinks: [remote]);
+```
+
+- `uploader` is a `Future<void> Function(List<LogRecord> batch)` callback —
+  you own the HTTP client, retry policy and auth headers.
+- `maxBufferSize` bounds memory usage; the oldest records are evicted first
+  when the buffer overflows.
+- `flushInterval` triggers a periodic background flush. Pass `Duration.zero`
+  to disable the timer and flush manually.
+
+### Zone-based correlation
+
+`moduleForZone` reads the correlation id from the current `Zone`, so every
+record emitted inside that zone inherits the same id.
+
+```dart
+import 'dart:async';
+
 final log = pipeline.moduleForZone('orders');
 
 await runZoned(
   () async => log.info('order created'),
   zoneValues: {'lx.cid': 'req-42'},
 );
+```
+
+`'lx.cid'` is the default correlation key. Override it per call when your
+app already uses a different zone key:
+
+```dart
+final log = pipeline.moduleForZone('orders', correlationKey: 'my.app.cid');
 ```
 
 ## Performance
@@ -74,12 +135,101 @@ await runZoned(
 
 Run `dart run tool/benchmark.dart` to reproduce the numbers on your machine.
 
-## Like it? Get in touch
+### Measured throughput
 
-If `logixa_logger` helps your project, please give the package a **like on pub.dev** — it supports the team and helps other developers find it.
+Measured on a mid-range Windows x64 machine with Dart 3.14 (100 000
+iterations for the emit cases, 20 000 for end-to-end). Your numbers vary with
+hardware — the script prints them for your own machine.
 
-- **Like on pub.dev**: [pub.dev/packages/logixa_logger](https://pub.dev/packages/logixa_logger)
-- **Comments, issues or ideas**: [github.com/Mostafa-Falcon/logixa_logger/issues](https://github.com/Mostafa-Falcon/logixa_logger/issues)
-- **Contact the team**: [logixa-ds.vercel.app](https://logixa-ds.vercel.app/)
+| Path | Result | Notes |
+| --- | --- | --- |
+| Disabled-level emit | **≈0.16–0.31 µs/op** | Short-circuits before allocating a `LogRecord` |
+| Enabled emit (queue only) | **≈3.2–5.2 µs/op** | Record creation + redaction + enqueue |
+| Emit + drain (memory sink) | **≈3.0–5.1 µs/op** | Full path including ring-buffer write |
 
-Feedback is always welcome — report a bug, request a feature, or tell us how you use the package.
+At the low end the pipeline sustains roughly **300 000 records/second** on the
+hot path, with the caller never blocking on sink IO.
+
+```bash
+dart run tool/benchmark.dart
+# disabled-level emit     : 0.16 us/op (100000 ops in 15 ms)
+# enabled emit (queue)    : 3.20 us/op (100000 ops in 319 ms)
+# emit+drain (memory sink): 2.96 us/op (20000 ops in 59 ms)
+```
+
+## Ecosystem telemetry
+
+`logixa_logger` is the sink for the whole Logixa ecosystem — but the other
+libraries never import it. They expose opt-in static hooks and the host app
+wires them through `LxTelemetryBridge`, a thin adapter that writes structured
+events into a module-scoped `LogixaLogger`:
+
+```dart
+// Imports assumed: package:logixa_db_sync/logixa_db_sync.dart,
+// package:logixa_math/logixa_math.dart, package:logixa_logger/logixa_logger.dart.
+final memory = MemoryLogSink(capacity: 200);
+final pipeline = LogPipeline(sinks: [memory]);
+final log = pipeline.module('app');
+final telemetry = LxTelemetryBridge(log);
+
+// logixa_db_sync emits LxSyncEvent on every SyncEventType.
+SyncTelemetry.onEvent = (event) => telemetry.emit(
+  event.name,
+  level: event.error != null ? LogLevel.error : LogLevel.info,
+  context: event.toStructuredMap(),
+  error: event.error,
+);
+
+// logixa_math emits LxMathEvent for matrix multiply, solve and FFT.
+LxMathTelemetry.onEvent = (event) => telemetry.emit(
+  event.name,
+  level: event.error != null ? LogLevel.error : LogLevel.info,
+  context: event.toStructuredMap(),
+  error: event.error,
+);
+```
+
+`LxTelemetryBridge` also has `record(LogRecord)` for sinks that already
+produce records, and a `minLevel` guard that short-circuits before any string
+formatting. See the [ecosystem guide](https://github.com/Mostafa-Falcon/logixa_ecosystem#readme)
+for the adapters that ship with `logixa_ecosystem` (`LxSyncTelemetryAdapter`,
+`LxMathTelemetryAdapter`).
+
+<!-- LOGIXA:ECOSYSTEM -->
+## Part of the Logixa ecosystem
+
+Every Logixa package is **standalone by default** — adopt only what you
+need. They are also designed to compose: no package depends on another,
+so you can mix and match freely without version lock-in.
+
+| Package | Use it for |
+| :--- | :--- |
+| [`logixa_state`](https://pub.dev/packages/logixa_state) | Signals, BLoC, commands and Arabic i18n |
+| [`logixa_db_sync`](https://pub.dev/packages/logixa_db_sync) | Offline-first SQLite to Supabase sync |
+| [`logixa_math`](https://pub.dev/packages/logixa_math) | ERP, payroll, finance and geodesy math |
+| [`logixa_design_system`](https://pub.dev/packages/logixa_design_system) | UI kit, theming and ERP widgets |
+
+Integrations are opt-in and live in the host app, not in the libraries:
+bridge `logixa_state` to `logixa_logger` through `LxStateEngine.observer`,
+and feed `logixa_db_sync` (`SyncTelemetry.onEvent` / `SyncConfig.logger`)
+and `logixa_math` (`LxMathTelemetry.onEvent`) into `logixa_logger` with
+`LxTelemetryBridge`. See the [ecosystem guide](https://github.com/Mostafa-Falcon/logixa_ecosystem#readme)
+for end-to-end wiring, including the `LogPipeline.minLevel` gotcha that
+silently drops `debug` records.
+
+<!-- /LOGIXA:ECOSYSTEM -->
+<!-- LOGIXA:FOOTER -->
+## License & changelog
+
+MIT — see the [LICENSE](LICENSE) file and the [CHANGELOG](CHANGELOG.md) for release history.
+
+## Credits
+
+Developed by **Logixa Digital Systems** — Lead Architect:
+Eng. Mostafa Mousa (أبو رحيم / Abu Raheem).
+
+- **Official showcase**: [logixa-ds.vercel.app](https://logixa-ds.vercel.app/)
+- **pub.dev**: [pub.dev/packages/logixa_logger](https://pub.dev/packages/logixa_logger)
+- **Source**: [github.com/Mostafa-Falcon/logixa_logger](https://github.com/Mostafa-Falcon/logixa_logger)
+
+<!-- /LOGIXA:FOOTER -->

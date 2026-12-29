@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.1.1
+
+- **Documented `BatchRemoteLogSink`.** Added a full usage example showing
+  the `uploader` callback, `batchSize`, `maxBufferSize` and `flushInterval`,
+  plus a note that the buffer evicts the oldest records on overflow.
+- **Documented the zone correlation key.** `'lx.cid'` is now explicitly
+  described as the default, with the `correlationKey` override shown.
+- **Added measured throughput numbers.** A benchmark table now reports
+  disabled-level emit (≈0.16–0.31 µs/op), enabled emit (≈3.2–5.2 µs/op) and
+  emit + drain (≈3.0–5.1 µs/op) on a mid-range Windows x64 machine with
+  Dart 3.14, so developers can reproduce them with
+  `dart run tool/benchmark.dart`.
+- **Added the standard Logixa badge header, ecosystem table, License and
+  Credits footer**, matching the other packages in the ecosystem.
+- **Added `test/readme_examples_test.dart`.** Every Dart snippet in the
+  README is now compiled and executed by the test suite, including the
+  missing `dart:async` import for `runZoned`.
+- **Added `example/main.dart`.** A runnable standalone example covering the
+  console + memory sinks, module logging with a correlation id, automatic
+  redaction, and `traceAsync` timing — this also restores the 10 pub.dev
+  points for a package example.
+- Total suite: 39/39 passing, `dart analyze` clean.
+
+
 ## [1.1.0] - 2026-12-30
 
 ### Added

@@ -6,6 +6,7 @@ import 'package:logixa_logger/src/log_record.dart';
 import 'package:logixa_logger/src/log_redactor.dart';
 import 'package:logixa_logger/src/log_sink.dart';
 import 'package:logixa_logger/src/log_sink_types.dart';
+import 'package:logixa_logger/src/log_trace.dart';
 
 /// Immutable snapshot of pipeline activity counters.
 class LogPipelineStats {
@@ -133,7 +134,11 @@ class LogPipeline {
   /// Enqueues [record] without blocking the caller; returns immediately.
   void submit(LogRecord record) {
     if (_closed || !record.level.meets(minLevel)) return;
-    final safeRecord = _redactor.redactRecord(record);
+    final safeRecord = lxTrace(
+      'LxLog.submit',
+      () => _redactor.redactRecord(record),
+      args: <String, Object?>{'module': record.module},
+    );
     if (_queue.length >= maxQueueSize) {
       final dropped = _queue.removeFirst();
       _droppedCount++;
@@ -150,17 +155,19 @@ class LogPipeline {
 
   Future<void> _drain() async {
     try {
-      while (_queue.isNotEmpty) {
-        final record = _queue.removeFirst();
-        for (final sink in _sinks) {
-          try {
-            await sink.write(record);
-          } on Object catch (error, stackTrace) {
-            _failureCount++;
-            _report('write', sink, record, error, stackTrace);
+      await lxTraceAsync('LxLog.drain', () async {
+        while (_queue.isNotEmpty) {
+          final record = _queue.removeFirst();
+          for (final sink in _sinks) {
+            try {
+              await sink.write(record);
+            } on Object catch (error, stackTrace) {
+              _failureCount++;
+              _report('write', sink, record, error, stackTrace);
+            }
           }
         }
-      }
+      });
     } finally {
       _draining = false;
       _drainCompleter?.complete();
