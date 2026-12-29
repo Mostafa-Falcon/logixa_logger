@@ -14,7 +14,7 @@ by **Logixa Digital Systems**.
 
 ```yaml
 dependencies:
-  logixa_logger: ^1.2.0
+  logixa_logger: ^1.2.1
 ```
 
 ```dart
