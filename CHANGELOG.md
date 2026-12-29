@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.2.0
+
+- **Batch buffer integrity (`BatchRemoteLogSink`, P1-3).** `_drain()` now
+  captures the uploaded batch by record identity and removes only those
+  records after `uploader` resolves. Previously it removed a fixed count from
+  the front of the queue, so a `write()` arriving while the upload was in
+  flight (or an overflow eviction) could delete records that were never
+  uploaded. A failed upload still keeps every record buffered for the next
+  cycle.
+- **Stack trace redaction (`LogRedactor.redactRecord`, P1-4).** The stack
+  trace is now passed through `redactString` (via `StackTrace.fromString`)
+  before the record leaves the pipeline, so tokens or query strings embedded
+  in source URLs and error messages cannot leak. `correlationId` is
+  intentionally preserved for tracing.
+- **Callback isolation (`LogPipeline`, P1-5).** `onSinkError` and
+  `onDroppedRecord` are invoked through a guarded helper; if the host
+  callback throws, the error is swallowed so the pipeline keeps draining and
+  never throws from a user-owned callback.
+- Added `test/pipeline_integrity_test.dart` (9 tests) covering concurrent
+  writes during upload, overflow during upload, failed-upload retention,
+  stack-trace redaction and throwing callbacks.
+- Total suite: 48/48 passing, `dart analyze` clean.
+
 ## 1.1.1
 
 - **Documented `BatchRemoteLogSink`.** Added a full usage example showing

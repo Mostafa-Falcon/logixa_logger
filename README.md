@@ -14,7 +14,7 @@ by **Logixa Digital Systems**.
 
 ```yaml
 dependencies:
-  logixa_logger: ^1.1.1
+  logixa_logger: ^1.2.0
 ```
 
 ```dart
@@ -24,6 +24,8 @@ import 'package:logixa_logger/logixa_logger.dart';
 ## Features
 
 - **Structured records (`LogRecord`):** UTC timestamps, `LogLevel` (`trace`..`fatal`), `module`, `correlationId`, `context`, `error`, and `stackTrace`.
+- **Privacy redaction (`LogRedactor`):** scrubs secrets from the message, context, error, **and the stack trace** before records reach any sink.
+- **Fault-isolated callbacks:** a throwing `onSinkError` or `onDroppedRecord` callback can never break the logging path.
 - **Automatic privacy redaction (`LogRedactor`):** Recursively masks sensitive keys (`password`, `token`, `jwt`, `secret`, `apiKey`, `pin`, etc.) and inline Bearer/JWT patterns before records reach any sink.
 - **Non-blocking pipeline (`LogPipeline`):** Bounded microtask dispatch queue with safe sink isolation, runtime sink management, counters, and structured failure callbacks.
 - **Composable sinks (`LogSink`):** `ConsoleLogSink`, `MemoryLogSink`, `RotatingFileLogSink` (native size-based rotation with web stub), and `BatchRemoteLogSink` (offline-buffered telemetry).
@@ -102,6 +104,9 @@ final pipeline = LogPipeline(sinks: [remote]);
   when the buffer overflows.
 - `flushInterval` triggers a periodic background flush. Pass `Duration.zero`
   to disable the timer and flush manually.
+- Uploaded records are removed by identity: a record written while an upload
+  is in flight is never mistaken for part of that batch, and a failed upload
+  keeps every record buffered for the next cycle.
 
 ### Zone-based correlation
 

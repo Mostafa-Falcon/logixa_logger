@@ -75,12 +75,19 @@ class BatchRemoteLogSink implements LogSink {
   Future<void> _drain() async {
     while (_buffer.isNotEmpty) {
       final count = _buffer.length < batchSize ? _buffer.length : batchSize;
+      // Capture the exact records being uploaded (by identity) so that a
+      // concurrent `write()` that evicts from the front or appends to the
+      // back while the uploader is in flight can never cause us to remove a
+      // record that was not part of the uploaded batch.
       final batch = _buffer.take(count).toList();
+      final batchIds = Set<LogRecord>.identity()..addAll(batch);
       try {
         await uploader(batch);
-        for (var i = 0; i < count; i++) {
-          if (_buffer.isNotEmpty) _buffer.removeFirst();
-        }
+        // Remove only the records that were actually uploaded and are still
+        // present. Anything evicted by overflow during the upload is already
+        // gone, and newly appended records are left untouched for the next
+        // batch.
+        _buffer.removeWhere(batchIds.contains);
       } on Object {
         // Keep unsent records buffered for the next flush cycle.
         break;

@@ -142,7 +142,7 @@ class LogPipeline {
     if (_queue.length >= maxQueueSize) {
       final dropped = _queue.removeFirst();
       _droppedCount++;
-      onDroppedRecord?.call(dropped);
+      _safeInvoke(() => onDroppedRecord?.call(dropped));
     }
     _queue.addLast(safeRecord);
     _acceptedCount++;
@@ -213,18 +213,32 @@ class LogPipeline {
     Object error,
     StackTrace stackTrace,
   ) {
-    onSinkError?.call(
-      LogSinkFailure(
-        sinkName: sink is NamedLogSink
-            ? sink.name
-            : sink.runtimeType.toString(),
-        operation: operation,
-        error: error,
-        stackTrace: stackTrace,
+    _safeInvoke(
+      () => onSinkError?.call(
+        LogSinkFailure(
+          sinkName: sink is NamedLogSink
+              ? sink.name
+              : sink.runtimeType.toString(),
+          operation: operation,
+          error: error,
+          stackTrace: stackTrace,
+        ),
+        record,
+        error,
       ),
-      record,
-      error,
     );
+  }
+
+  /// Runs a user-supplied diagnostic callback, swallowing any error it throws
+  /// so a faulty callback can never break the logging path or leak an
+  /// unhandled async error.
+  static void _safeInvoke(void Function() callback) {
+    try {
+      callback();
+    } on Object {
+      // Deliberately ignored: the pipeline must keep draining and never throw
+      // from a callback owned by the host application.
+    }
   }
 }
 

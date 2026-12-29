@@ -50,11 +50,20 @@ class LogRedactor {
   );
 
   /// Returns a redacted copy of [record].
+  ///
+  /// Every free-form field is scrubbed: [LogRecord.message], the [LogRecord.context]
+  /// values, the stringified [LogRecord.error], and the stringified
+  /// [LogRecord.stackTrace] (stack frames can embed query strings or tokens in
+  /// source URLs and error messages).
   LogRecord redactRecord(LogRecord record) {
     final redactedContext = _redactMap(record.context);
     final redactedError = record.error == null
         ? null
         : redactString(record.error.toString());
+    final stackTrace = record.stackTrace;
+    final redactedStackTrace = stackTrace == null
+        ? null
+        : StackTrace.fromString(redactString(stackTrace.toString()));
     return LogRecord(
       timestamp: record.timestamp,
       level: record.level,
@@ -63,7 +72,7 @@ class LogRedactor {
       correlationId: record.correlationId,
       context: Map<String, Object?>.unmodifiable(redactedContext),
       error: redactedError,
-      stackTrace: record.stackTrace,
+      stackTrace: redactedStackTrace,
     );
   }
 
