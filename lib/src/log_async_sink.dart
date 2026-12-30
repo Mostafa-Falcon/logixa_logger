@@ -1,7 +1,10 @@
 import 'dart:async';
 
+import 'package:logixa_logger/src/log_async_utils.dart';
 import 'package:logixa_logger/src/log_record.dart';
+import 'package:logixa_logger/src/log_retry_policy.dart';
 import 'package:logixa_logger/src/log_sink.dart';
+import 'package:logixa_logger/src/log_sink_types.dart';
 
 /// Async draining queue for sinks that write slowly (files, network, IO).
 ///
@@ -12,20 +15,53 @@ import 'package:logixa_logger/src/log_sink.dart';
 /// Usage:
 /// ```dart
 /// final ui = AsyncBufferedLogSink(
-///   delegate: RotatingFileLogSink('app.log'),
+///   RotatingFileLogSink('app.log'),
 ///   flushInterval: const Duration(milliseconds: 250),
 /// );
 /// final pipeline = LogPipeline(sinks: [ui]);
 /// ```
-class AsyncBufferedLogSink implements LogSink {
+///
+/// Failures are observable: a failing delegate increments [failureCount],
+/// updates [lastFailure] and [health], and is reported through [onWriteError]
+/// and to the enclosing pipeline's `onSinkError`. Failed records are restored
+/// to the front of the buffer (bounded by [maxBufferSize]) and retried.
+class AsyncBufferedLogSink implements LogSink, LogSinkHealthReporter {
   /// Creates an async-buffered wrapper around a delegate sink.
+  ///
+  /// Throws [ArgumentError] when [maxBufferSize], [flushInterval], or
+  /// [drainTimeout] are outside their valid ranges, so misconfiguration is
+  /// caught in release builds too.
   AsyncBufferedLogSink(
     LogSink delegate, {
     this.maxBufferSize = 2048,
     this.flushInterval = const Duration(milliseconds: 500),
     this.flushOnEveryRecord = false,
-  }) : assert(maxBufferSize > 0, 'maxBufferSize must be positive'),
-       _delegate = delegate;
+    this.retryPolicy,
+    this.onWriteError,
+    this.drainTimeout,
+  }) : _delegate = delegate {
+    if (maxBufferSize <= 0) {
+      throw ArgumentError.value(
+        maxBufferSize,
+        'maxBufferSize',
+        'must be positive',
+      );
+    }
+    if (flushInterval.isNegative) {
+      throw ArgumentError.value(
+        flushInterval,
+        'flushInterval',
+        'must not be negative',
+      );
+    }
+    if (drainTimeout != null && drainTimeout!.isNegative) {
+      throw ArgumentError.value(
+        drainTimeout,
+        'drainTimeout',
+        'must not be negative',
+      );
+    }
+  }
 
   final LogSink _delegate;
 
@@ -38,11 +74,31 @@ class AsyncBufferedLogSink implements LogSink {
   /// When true, each record triggers an immediate flush of the batch.
   final bool flushOnEveryRecord;
 
+  /// Retry policy applied inside one drain cycle. `null` means one attempt.
+  final LogRetryPolicy? retryPolicy;
+
+  /// Callback for hosts that use this sink without a pipeline.
+  final LogSinkErrorHandler? onWriteError;
+
+  /// Exposed to the pipeline through [LogSinkHealthReporter]; same callback
+  /// as [onWriteError].
+  @override
+  LogSinkErrorHandler? get onUploadError => onWriteError;
+
+  /// Maximum time [close] waits for the final drain (for example a delegate
+  /// stuck on a hung write). `null` waits forever.
+  final Duration? drainTimeout;
+
   final List<LogRecord> _buffer = <LogRecord>[];
   Timer? _timer;
   bool _closed = false;
   int _droppedCount = 0;
   int _writtenCount = 0;
+  int _failureCount = 0;
+  int _retryCount = 0;
+  LogSinkFailure? _lastFailure;
+  LogSinkHealth _health = LogSinkHealth.healthy;
+  DateTime? _failingSince;
 
   /// The flush operation currently in flight, or `null` when the sink is idle.
   ///
@@ -58,8 +114,25 @@ class AsyncBufferedLogSink implements LogSink {
   /// Records forwarded to the delegate so far.
   int get writtenCount => _writtenCount;
 
+  /// Failed drain cycles so far.
+  int get failureCount => _failureCount;
+
+  /// Retry attempts (not first attempts) made after a failure.
+  int get retryCount => _retryCount;
+
+  /// The most recent delegate failure, or `null` when nothing has failed.
+  @override
+  LogSinkFailure? get lastFailure => _lastFailure;
+
+  /// Whether [close] has been called.
+  bool get isClosed => _closed;
+
   /// Records waiting to be written.
   int get bufferedCount => _buffer.length;
+
+  /// Operational health derived from the latest drain outcomes.
+  @override
+  LogSinkHealth get health => _health;
 
   @override
   void write(LogRecord record) {
@@ -86,6 +159,11 @@ class AsyncBufferedLogSink implements LogSink {
     });
   }
 
+  /// Drains buffered records into the delegate.
+  ///
+  /// Concurrent callers join the same in-flight drain. Never throws: delegate
+  /// failures are counted, exposed through [lastFailure], reported through
+  /// [onWriteError] and the pipeline, and the failed records stay buffered.
   @override
   Future<void> flush() {
     // Re-entrancy guard: a periodic timer tick, an unawaited flush started
@@ -112,31 +190,91 @@ class AsyncBufferedLogSink implements LogSink {
   ///
   /// On the first delegate failure the failed and remaining records of the
   /// batch are put back at the front of the buffer (preserving order) and the
-  /// drain stops; the next flush retries them. The buffer is never allowed to
-  /// exceed [maxBufferSize]: when records that arrived while the batch was in
-  /// flight push the restored prefix past the limit, the oldest entries are
-  /// evicted and counted in [droppedCount].
+  /// drain stops; the next flush retries them. When [retryPolicy] allows
+  /// multiple attempts, the drain retries with backoff before giving up. The
+  /// buffer is never allowed to exceed [maxBufferSize]: when records that
+  /// arrived while the batch was in flight push the restored prefix past the
+  /// limit, the oldest entries are evicted and counted in [droppedCount].
   Future<void> _drain() async {
     while (_buffer.isNotEmpty) {
       final batch = List<LogRecord>.of(_buffer);
       _buffer.clear();
-      var written = 0;
-      try {
-        for (final record in batch) {
-          await _delegate.write(record);
-          written++;
-          _writtenCount++;
-        }
-      } on Object {
-        // Preserve failed and unwritten records at the front of the buffer.
-        _buffer.insertAll(0, batch.skip(written));
+      final outcome = await _writeBatch(batch);
+      if (outcome.written < batch.length) {
+        // Put the failed and unwritten records back at the front of the
+        // buffer, ahead of records that arrived while the batch was in
+        // flight, so ordering stays stable. Already-written records are not
+        // repeated.
+        _buffer.insertAll(0, batch.sublist(outcome.written));
         _enforceCapacity();
-        // If records arrived while the batch was draining, they now sit after
-        // the restored ones so ordering stays stable. Stop and let the next
-        // flush retry instead of spinning on a failing delegate.
         break;
       }
     }
+  }
+
+  /// Writes [batch] to the delegate, applying the retry policy.
+  ///
+  /// Returns how many leading records were written. On failure the rest of
+  /// the batch is left for the caller to restore, and the failure is counted,
+  /// stored in [lastFailure], and reported.
+  Future<_DrainOutcome> _writeBatch(List<LogRecord> batch) async {
+    final policy = retryPolicy;
+    final maxAttempts = policy?.maxAttemptsPerFlush ?? 1;
+    var written = 0;
+    Object? lastError;
+    StackTrace? lastStackTrace;
+    for (var attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (attempt > 1) {
+        _retryCount++;
+        final delay = policy!.delayFor(
+          attempt - 1,
+          error: lastError,
+          elapsedInCycle: _failingSince == null
+              ? Duration.zero
+              : DateTime.now().difference(_failingSince!),
+        );
+        if (delay > Duration.zero) await delayFor(delay);
+      }
+      try {
+        for (var i = written; i < batch.length; i++) {
+          await _delegate.write(batch[i]);
+          written++;
+          _writtenCount++;
+        }
+        _health = LogSinkHealth.healthy;
+        _failingSince = null;
+        return _DrainOutcome(written);
+      } on Object catch (error, stackTrace) {
+        lastError = error;
+        lastStackTrace = stackTrace;
+      }
+    }
+    final error = lastError ?? StateError('Delegate failed without an error');
+    final stack = lastStackTrace ?? StackTrace.current;
+    _failureCount++;
+    _health = _writtenCount > 0 ? LogSinkHealth.degraded : LogSinkHealth.failed;
+    _failingSince ??= DateTime.now();
+    final failure = LogSinkFailure(
+      sinkName: _delegateName,
+      operation: 'write',
+      error: error,
+      stackTrace: stack,
+      target: this,
+    );
+    _lastFailure = failure;
+    final callback = onWriteError;
+    if (callback != null) {
+      try {
+        callback(
+          failure,
+          written < batch.length ? batch[written] : null,
+          error,
+        );
+      } on Object {
+        // A faulty diagnostic callback must never break the drain.
+      }
+    }
+    return _DrainOutcome(written);
   }
 
   /// Trims the oldest buffered records so the buffer never exceeds
@@ -150,6 +288,20 @@ class AsyncBufferedLogSink implements LogSink {
     }
   }
 
+  String get _delegateName {
+    final delegate = _delegate;
+    if (delegate is NamedLogSink && delegate.name.isNotEmpty) {
+      return delegate.name;
+    }
+    return _delegate.runtimeType.toString();
+  }
+
+  /// Joins any in-flight drain, drains the remaining records (honouring
+  /// [retryPolicy]), then closes the delegate.
+  ///
+  /// Waits at most [drainTimeout] for the drain; when it elapses the delegate
+  /// is still closed (so it cannot leak) and a `close` failure is recorded —
+  /// the delegate may still be finishing its last write in the background.
   @override
   Future<void> close() async {
     _closed = true;
@@ -158,10 +310,46 @@ class AsyncBufferedLogSink implements LogSink {
     // Join any in-flight flush first so the delegate is never closed while a
     // write is still awaiting it, then drain whatever is left.
     final inFlight = _activeFlush;
-    if (inFlight != null) {
-      await inFlight;
+    final pending = inFlight ?? flush();
+    try {
+      await awaitWithTimeout(pending, drainTimeout);
+    } on TimeoutException catch (error, stackTrace) {
+      _failureCount++;
+      final failure = LogSinkFailure(
+        sinkName: runtimeType.toString(),
+        operation: 'close',
+        error: error,
+        stackTrace: stackTrace,
+        target: this,
+      );
+      _lastFailure = failure;
+      _health = LogSinkHealth.failed;
+      final callback = onWriteError;
+      if (callback != null) {
+        try {
+          callback(failure, null, error);
+        } on Object {
+          // Ignored: close must always complete.
+        }
+      }
     }
-    await flush();
     await _delegate.close();
   }
+
+  /// Accepts failures the pipeline isolated for this sink; see
+  /// [LogSinkHealthReporter].
+  @override
+  void reportFailure(LogSinkFailure failure, [LogRecord? record]) {
+    _lastFailure = failure;
+    _health = _writtenCount > 0 ? LogSinkHealth.degraded : LogSinkHealth.failed;
+    _failingSince ??= DateTime.now();
+  }
+}
+
+/// Result of one batch write attempt cycle.
+class _DrainOutcome {
+  const _DrainOutcome(this.written);
+
+  /// Number of leading records successfully written to the delegate.
+  final int written;
 }

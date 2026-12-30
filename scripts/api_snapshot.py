@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -30,20 +31,27 @@ BASELINE_NAME = "public_api.snapshot"
 def dart_executable() -> str:
     """Resolves the Dart SDK binary across platforms.
 
-    Honors `DART_SDK` / `FLUTTER_ROOT` when set, otherwise falls back to the
-    `dart` shim on PATH (which may be a batch file on Windows and therefore
-    not directly executable by `subprocess`).
+    Honors `DART_SDK` / `FLUTTER_ROOT` when set, then derives the Flutter SDK
+    root from the `dart` shim on PATH (on Windows `dart` is `flutter/bin/
+    dart.bat`, whose real SDK lives in `cache/dart-sdk`), and finally falls
+    back to the `dart` shim itself (which `subprocess` cannot execute on
+    Windows because it is a batch file).
     """
     candidates: list[Path] = []
+    exe = "dart.exe" if os.name == "nt" else "dart"
     sdk = os.environ.get("DART_SDK")
     if sdk:
-        candidates.append(Path(sdk) / "bin" / ("dart.exe" if os.name == "nt" else "dart"))
+        candidates.append(Path(sdk) / "bin" / exe)
     flutter_root = os.environ.get("FLUTTER_ROOT")
     if flutter_root:
-        candidates.append(
-            Path(flutter_root) / "bin" / "cache" / "dart-sdk" / "bin"
-            / ("dart.exe" if os.name == "nt" else "dart")
-        )
+        candidates.append(Path(flutter_root) / "bin" / "cache" / "dart-sdk" / "bin" / exe)
+    shim = shutil.which("dart")
+    if shim:
+        shim_dir = Path(shim).resolve().parent
+        # dart.bat lives in flutter/bin; the real SDK is flutter/bin/cache.
+        candidates.append(shim_dir / "cache" / "dart-sdk" / "bin" / exe)
+        candidates.append(shim_dir.parent / "cache" / "dart-sdk" / "bin" / exe)
+        candidates.append(shim_dir / exe)
     for candidate in candidates:
         if candidate.exists():
             return str(candidate)
@@ -59,6 +67,13 @@ TOP_LEVEL_RE = re.compile(
 )
 FUNC_RE = re.compile(
     r"^(?P<ret>[A-Za-z0-9_<>, ?.()]+?)\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\("
+)
+# Generic top-level functions (`Future<R> lxCompute<R>(`) only appear in
+# column 0; the return type starts with a letter so indented class members
+# (which begin with spaces) never match.
+GENERIC_FUNC_RE = re.compile(
+    r"^(?P<ret>[A-Za-z_][A-Za-z0-9_<>, ?.()]*?)\s+"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*<[^()]*?>\s*\("
 )
 
 
@@ -99,6 +114,10 @@ def collect_declarations(package_dir: Path) -> list[str]:
             match = FUNC_RE.match(line)
             if match and not match.group("name").startswith("_"):
                 lines.append(f"fn {match.group('name')}")
+                continue
+            match = GENERIC_FUNC_RE.match(line)
+            if match and not match.group("name").startswith("_"):
+                lines.append(f"fn {match.group('name')}")
     return sorted(set(lines))
 
 
@@ -114,18 +133,6 @@ def collect_exports(package_dir: Path) -> list[str]:
     return exports
 
 
-def _relative_path(path: Path, package_dir: Path) -> str:
-    """Returns a stable package-relative path for snapshots.
-
-    CI runs on Linux while local development often runs on Windows, so the
-    snapshot must not encode machine-specific absolute paths.
-    """
-    try:
-        return path.resolve().relative_to(package_dir.resolve()).as_posix()
-    except ValueError:
-        return path.as_posix()
-
-
 def collect_warnings(package_dir: Path) -> list[str]:
     """Collects analyzer issues that affect the public API surface."""
     issues = analyze(package_dir)
@@ -135,7 +142,7 @@ def collect_warnings(package_dir: Path) -> list[str]:
         if kind in {"LINT", "INFO"} and not issue.get("severity", 0) >= 2:
             continue
         location = issue.get("location", {})
-        file_path = _relative_path(Path(location.get("file", "")), package_dir)
+        file_path = Path(location.get("file", "")).name
         message = issue.get("message", "").replace("\n", " ")
         warnings.append(f"{kind}: {file_path}:{location.get('range', {}).get('start', {}).get('line', 0)} {message}")
     return sorted(warnings)

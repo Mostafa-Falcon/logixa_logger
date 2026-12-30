@@ -6,8 +6,11 @@ import 'package:logixa_logger/src/log_sink.dart';
 /// Bounded in-memory ring-buffer [LogSink] for diagnostics and unit tests.
 class MemoryLogSink implements LogSink {
   /// Creates a ring-buffer sink retaining at most [capacity] records.
-  MemoryLogSink({this.capacity = 500})
-    : assert(capacity > 0, 'capacity must be positive');
+  MemoryLogSink({this.capacity = 500}) {
+    if (capacity <= 0) {
+      throw ArgumentError.value(capacity, 'capacity', 'must be positive');
+    }
+  }
 
   /// Maximum number of retained records; oldest entries are evicted first.
   final int capacity;

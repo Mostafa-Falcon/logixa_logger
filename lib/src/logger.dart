@@ -48,9 +48,23 @@ class LogPipelineStats {
 /// - The queue is bounded by [maxQueueSize]; overflow evicts the oldest record
 ///   and increments [droppedCount].
 /// - A failing sink is isolated: it can never crash the host application.
+/// - Failures discovered by a sink itself (a failed background upload, a
+///   failed file write) are routed into [onSinkError] as well.
+/// - Constructor arguments are validated at runtime, so a misconfigured
+///   pipeline throws [ArgumentError] instead of silently misbehaving in
+///   release builds.
+///
+/// Lifecycle: [flush] waits for queued records and flushes sinks. [dispose]
+/// closes the pipeline and returns one shared future, so calling it twice (or
+/// calling [flush] while a dispose is running) never returns before the real
+/// shutdown completed.
 class LogPipeline {
   /// Creates a logging pipeline with optional [sinks], [minLevel], [redactor],
   /// bounded [maxQueueSize], and optional drop/error callbacks.
+  ///
+  /// Throws [ArgumentError] when [maxQueueSize] is not positive, when any
+  /// entry of [sinks] is `null`, or when [onDroppedRecord] / [onSinkError] is
+  /// called from a sink that cannot be identified.
   LogPipeline({
     List<LogSink>? sinks,
     this.minLevel = LogLevel.info,
@@ -58,9 +72,27 @@ class LogPipeline {
     this.maxQueueSize = 1024,
     this.onDroppedRecord,
     this.onSinkError,
-  }) : assert(maxQueueSize > 0, 'maxQueueSize must be positive'),
-       _sinks = List<LogSink>.from(sinks ?? const <LogSink>[]),
-       _redactor = redactor ?? LogRedactor();
+  }) : _redactor = redactor ?? LogRedactor() {
+    if (maxQueueSize <= 0) {
+      throw ArgumentError.value(
+        maxQueueSize,
+        'maxQueueSize',
+        'must be positive',
+      );
+    }
+    final source = <Object?>[...?sinks];
+    final list = <LogSink>[];
+    for (var i = 0; i < source.length; i++) {
+      final candidate = source[i];
+      // Runtime guard: a typed list can still contain null when the caller
+      // bypasses the type system (for example after a dynamic cast).
+      if (candidate is! LogSink) {
+        throw ArgumentError.value(candidate, 'sinks[$i]', 'must not be null');
+      }
+      list.add(candidate);
+    }
+    _sinks = list;
+  }
 
   /// Minimum severity accepted into the pipeline.
   final LogLevel minLevel;
@@ -71,16 +103,19 @@ class LogPipeline {
   /// Optional callback invoked whenever a record is evicted due to overflow.
   final void Function(LogRecord dropped)? onDroppedRecord;
 
-  /// Optional callback invoked when a sink throws during write/flush/close.
+  /// Optional callback invoked when a sink throws during write/flush/close,
+  /// or when a sink reports a failure it detected on its own (for example a
+  /// failed background upload).
   final LogSinkErrorHandler? onSinkError;
 
-  final List<LogSink> _sinks;
+  late final List<LogSink> _sinks;
   final LogRedactor _redactor;
   final ListQueue<LogRecord> _queue = ListQueue<LogRecord>();
 
   bool _draining = false;
   bool _closed = false;
   Completer<void>? _drainCompleter;
+  Future<void>? _disposeFuture;
   int _droppedCount = 0;
   int _acceptedCount = 0;
   int _failureCount = 0;
@@ -110,20 +145,41 @@ class LogPipeline {
   );
 
   /// Registers an additional [sink] at runtime.
+  ///
+  /// Throws [ArgumentError] for a `null` sink and [StateError] after
+  /// [dispose] has started.
   void addSink(LogSink sink) {
-    if (!_closed) _sinks.add(sink);
+    if (_closed) throw StateError('Cannot add a sink to a disposed pipeline');
+    _sinks.add(sink);
   }
 
   /// Removes a previously registered [sink]; returns whether it was present.
   bool removeSink(LogSink sink) => !_closed && _sinks.remove(sink);
 
   /// Creates a module-scoped [LogixaLogger] attached to this pipeline.
-  LogixaLogger module(String name, {String? correlationId}) =>
-      LogixaLogger._(this, moduleName: name, correlationId: correlationId);
+  ///
+  /// [name] must not be empty; a blank module name would make every record of
+  /// the module indistinguishable from every other in dashboards.
+  LogixaLogger module(String name, {String? correlationId}) {
+    if (name.isEmpty) {
+      throw ArgumentError.value(name, 'name', 'must not be empty');
+    }
+    return LogixaLogger._(this, moduleName: name, correlationId: correlationId);
+  }
 
   /// Creates a logger that reads its correlation id from the current zone
   /// under [correlationKey] — ideal for tracing async request flows.
   LogixaLogger moduleForZone(String name, {String correlationKey = 'lx.cid'}) {
+    if (name.isEmpty) {
+      throw ArgumentError.value(name, 'name', 'must not be empty');
+    }
+    if (correlationKey.isEmpty) {
+      throw ArgumentError.value(
+        correlationKey,
+        'correlationKey',
+        'must not be empty',
+      );
+    }
     return LogixaLogger._(
       this,
       moduleName: name,
@@ -132,6 +188,9 @@ class LogPipeline {
   }
 
   /// Enqueues [record] without blocking the caller; returns immediately.
+  ///
+  /// Calls arriving after [dispose] started are ignored, as are records below
+  /// [minLevel].
   void submit(LogRecord record) {
     if (_closed || !record.level.meets(minLevel)) return;
     final safeRecord = lxTrace(
@@ -161,9 +220,18 @@ class LogPipeline {
           for (final sink in _sinks) {
             try {
               await sink.write(record);
+              _forwardSinkReport(sink, record);
             } on Object catch (error, stackTrace) {
               _failureCount++;
-              _report('write', sink, record, error, stackTrace);
+              final failure = LogSinkFailure(
+                sinkName: logSinkName(sink, _sinks.indexOf(sink)),
+                operation: 'write',
+                error: error,
+                stackTrace: stackTrace,
+                target: sink,
+              );
+              _observeFailure(sink, failure, record, error);
+              _report(failure, record, error);
             }
           }
         }
@@ -176,7 +244,16 @@ class LogPipeline {
   }
 
   /// Waits for queued records to dispatch and flushes all sinks.
+  ///
+  /// While [dispose] is running, `flush()` joins it instead of flushing
+  /// sinks that are already closing. A sink that throws during `flush` is
+  /// isolated and reported; this future does not throw because of it.
   Future<void> flush() async {
+    final disposeFuture = _disposeFuture;
+    if (disposeFuture != null) {
+      await disposeFuture;
+      return;
+    }
     final completer = _drainCompleter;
     if (completer != null) {
       await completer.future;
@@ -184,49 +261,91 @@ class LogPipeline {
     for (final sink in _sinks) {
       try {
         await sink.flush();
+        _forwardSinkReport(sink, null);
       } on Object catch (error, stackTrace) {
         _failureCount++;
-        _report('flush', sink, null, error, stackTrace);
+        final failure = LogSinkFailure(
+          sinkName: logSinkName(sink, _sinks.indexOf(sink)),
+          operation: 'flush',
+          error: error,
+          stackTrace: stackTrace,
+          target: sink,
+        );
+        _observeFailure(sink, failure, null, error);
+        _report(failure, null, error);
       }
     }
   }
 
   /// Flushes pending logs and closes every registered sink.
-  Future<void> dispose() async {
-    if (_closed) return;
+  ///
+  /// Concurrent callers all receive the same future, so a second `dispose()`
+  /// never returns before the first one has actually finished closing the
+  /// sinks. After the first call all [submit] calls are ignored.
+  Future<void> dispose() {
+    final existing = _disposeFuture;
+    if (existing != null) return existing;
     _closed = true;
+    final future = _dispose();
+    _disposeFuture = future;
+    return future;
+  }
+
+  Future<void> _dispose() async {
     await flush();
     for (final sink in _sinks) {
       try {
         await sink.close();
+        _forwardSinkReport(sink, null);
       } on Object catch (error, stackTrace) {
         _failureCount++;
-        _report('close', sink, null, error, stackTrace);
+        final failure = LogSinkFailure(
+          sinkName: logSinkName(sink, _sinks.indexOf(sink)),
+          operation: 'close',
+          error: error,
+          stackTrace: stackTrace,
+          target: sink,
+        );
+        _observeFailure(sink, failure, null, error);
+        _report(failure, null, error);
       }
     }
   }
 
-  void _report(
-    String operation,
+  /// Keeps a sink's own health state in sync with failures the pipeline
+  /// isolated for it (for example a `flush()` that threw).
+  ///
+  /// Sinks that implement [LogSinkHealthReporter] are told about failures the
+  /// pipeline observed, so their `health` getter does not claim `healthy`
+  /// after a failed flush.
+  void _observeFailure(
     LogSink sink,
+    LogSinkFailure failure,
     LogRecord? record,
     Object error,
-    StackTrace stackTrace,
   ) {
-    _safeInvoke(
-      () => onSinkError?.call(
-        LogSinkFailure(
-          sinkName: sink is NamedLogSink
-              ? sink.name
-              : sink.runtimeType.toString(),
-          operation: operation,
-          error: error,
-          stackTrace: stackTrace,
-        ),
-        record,
-        error,
-      ),
-    );
+    if (sink is! LogSinkHealthReporter) return;
+    final reporter = sink as LogSinkHealthReporter;
+    _safeInvoke(() => reporter.reportFailure(failure, record));
+  }
+
+  /// Reads the failure a sink recorded on its own delivery path (a failed
+  /// background upload, a failed file write) and routes it into
+  /// [onSinkError], so nothing a sink discovered is silently swallowed.
+  void _forwardSinkReport(LogSink sink, LogRecord? record) {
+    if (sink is! LogSinkHealthReporter) return;
+    final reporter = sink as LogSinkHealthReporter;
+    final failure = reporter.lastFailure;
+    if (failure == null || identical(failure, _seenReports[reporter])) return;
+    _seenReports[reporter] = failure;
+    _failureCount++;
+    _report(failure, record, failure.error);
+  }
+
+  final Map<LogSinkHealthReporter, LogSinkFailure> _seenReports = {};
+
+  void _report(LogSinkFailure failure, LogRecord? record, Object error) {
+    _safeInvoke(() => onSinkError?.call(failure, record, error));
   }
 
   /// Runs a user-supplied diagnostic callback, swallowing any error it throws

@@ -452,16 +452,22 @@ void main() {
       final fanOut = MultiLogSink(<LogSink>[first, second]);
       addTearDown(fanOut.close);
 
+      // Collect the drain futures so the test actually waits for delivery:
+      // each write completes when its record has reached both children.
+      final pending = <Future<void>>[];
       for (var i = 0; i < 5000; i++) {
-        fanOut.write(
-          LogRecord(
-            timestamp: DateTime.utc(2026),
-            level: LogLevel.warn,
-            module: 'stress',
-            message: 'fan-$i',
+        pending.add(
+          fanOut.write(
+            LogRecord(
+              timestamp: DateTime.utc(2026),
+              level: LogLevel.warn,
+              module: 'stress',
+              message: 'fan-$i',
+            ),
           ),
         );
       }
+      await Future.wait(pending);
 
       expect(first.records, hasLength(16));
       expect(second.records, hasLength(8));
