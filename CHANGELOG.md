@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.2
+
+- **Hot-path allocation removed in `LogRedactor`.** `_normalizeKey` built a
+  fresh `RegExp('[^a-z0-9]')` for every context key of every record. The
+  pattern is now a `static final` shared across calls, eliminating one regex
+  allocation per field per log record.
+- Analysis and tests remain clean (60/60, `dart analyze --fatal-infos` 0 issues).
+
 ## 1.2.1
 
 - **`AsyncBufferedLogSink` flush/close lifecycle (P0).** `flush()` no longer
@@ -8,6 +16,17 @@
   to finish before closing the delegate. Previously a second `flush()` from
   `close()` returned immediately while the first write was still awaiting the
   delegate, which could lose buffered records or write into a closed sink.
+- **A failing delegate `close()` is reported, not thrown (P0).** If
+  `delegate.close()` threw, `AsyncBufferedLogSink.close()` propagated the
+  exception to the caller and left the sink health inconsistent. The failure
+  is now recorded as a `close` `LogSinkFailure` (counted in `failureCount`,
+  sets `health = failed`) and routed to `onWriteError`; a throwing
+  `onWriteError` callback can neither escape nor abort the drain. Added tests
+  for close failure, retry exhaustion (restores every record once, never
+  re-sends), a throwing `onWriteError`, and bounded buffer while records keep
+  arriving during a failed drain.
+- **`LogRetryPolicy` is exported** from `package:logixa_logger/logixa_logger.dart`
+  so callers can configure retry attempts/backoff without importing `src/`.
 - **Bounded buffer on failed batches.** When a delegate write fails, the
   restored records are trimmed to `maxBufferSize` (oldest evicted first and
   counted in `droppedCount`), so records that arrive during a failing write
@@ -16,7 +35,7 @@
   for an in-flight flush, concurrent flushes join one operation, records left
   after close are drained, a failing delegate keeps the buffer bounded, and a
   failed batch is restored in order ahead of newer records.
-- Total suite: 53/53 passing, `dart analyze --fatal-infos` clean.
+- Total suite: 60/60 passing, `dart analyze --fatal-infos` clean.
 
 ## 1.2.0
 

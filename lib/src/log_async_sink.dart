@@ -333,7 +333,33 @@ class AsyncBufferedLogSink implements LogSink, LogSinkHealthReporter {
         }
       }
     }
-    await _delegate.close();
+    try {
+      await _delegate.close();
+    } on Object catch (error, stackTrace) {
+      // A delegate that throws while closing must not surface from close():
+      // the pipeline closes every sink during teardown, and one broken
+      // delegate would otherwise abort the shutdown of all the others. The
+      // failure is recorded like a drain failure so health/lastFailure tell
+      // the host what happened.
+      _failureCount++;
+      _health = LogSinkHealth.failed;
+      final failure = LogSinkFailure(
+        sinkName: _delegateName,
+        operation: 'close',
+        error: error,
+        stackTrace: stackTrace,
+        target: this,
+      );
+      _lastFailure = failure;
+      final callback = onWriteError;
+      if (callback != null) {
+        try {
+          callback(failure, null, error);
+        } on Object {
+          // Ignored: close must always complete.
+        }
+      }
+    }
   }
 
   /// Accepts failures the pipeline isolated for this sink; see

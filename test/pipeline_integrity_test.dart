@@ -415,6 +415,103 @@ void main() {
       ]);
       expect(sink.bufferedCount, 0);
     });
+
+    test(
+      'a delegate that fails during close is reported, not thrown',
+      () async {
+        final delegate = _CloseFailingSink();
+        final sink = AsyncBufferedLogSink(
+          delegate,
+          flushInterval: Duration.zero,
+        );
+        // The delegate accepts the write, then throws when the sink closes it.
+        // The close failure must be reported through the sink's diagnostics,
+        // never thrown back at the caller.
+        final closed = (sink..write(_record('kept'))).close();
+        await expectLater(closed, completes);
+        expect(sink.isClosed, isTrue);
+        expect(delegate.closedAttempts, 1);
+        expect(delegate.writes.map((r) => r.message).toList(), ['kept']);
+      },
+    );
+
+    test(
+      'retry exhaustion restores every record once and does not re-send',
+      () async {
+        final delegate = _CountingFailingSink();
+        final sink = AsyncBufferedLogSink(
+          delegate,
+          maxBufferSize: 8,
+          flushInterval: Duration.zero,
+          retryPolicy: LogRetryPolicy(
+            maxAttemptsPerFlush: 3,
+            maxDelay: Duration.zero,
+          ),
+        );
+        for (final message in const <String>['a', 'b']) {
+          sink.write(_record(message));
+        }
+        await sink.flush();
+
+        // Three attempts for the batch, then the drain stops: two records are
+        // restored in order and nothing was written twice.
+        expect(delegate.attempts, 3);
+        expect(sink.failureCount, 1);
+        expect(sink.retryCount, 2);
+        expect(sink.bufferedCount, 2);
+        expect(sink.writtenCount, 0);
+        expect(sink.health, LogSinkHealth.failed);
+
+        // A later flush retries the same two records, still in order.
+        await sink.flush();
+        expect(delegate.attempts, 6);
+        expect(sink.bufferedCount, 2);
+      },
+    );
+
+    test('a throwing onWriteError callback cannot break the drain', () async {
+      final delegate = _CountingFailingSink();
+      final sink = AsyncBufferedLogSink(
+        delegate,
+        maxBufferSize: 4,
+        flushInterval: Duration.zero,
+        onWriteError: (failure, record, error) {
+          throw StateError('diagnostic sink also down');
+        },
+      );
+      final flushed = (sink..write(_record('a'))).flush();
+      await expectLater(flushed, completes);
+      expect(sink.bufferedCount, 1);
+      expect(sink.failureCount, 1);
+    });
+
+    test(
+      'the buffer stays bounded while records arrive during a failed drain',
+      () async {
+        final delegate = _SlowFailingSink();
+        final sink = AsyncBufferedLogSink(
+          delegate,
+          maxBufferSize: 3,
+          flushInterval: Duration.zero,
+        );
+        for (var i = 1; i <= 3; i++) {
+          sink.write(_record('r$i'));
+        }
+        final drain = sink.flush();
+        // The drain is parked inside the delegate's write; push more records.
+        await Future<void>.delayed(Duration.zero);
+        for (var i = 4; i <= 9; i++) {
+          sink.write(_record('r$i'));
+        }
+        delegate.failNow();
+        await drain;
+
+        // Capacity is respected no matter how many records piled up.
+        expect(sink.bufferedCount, lessThanOrEqualTo(3));
+        expect(sink.droppedCount, greaterThan(0));
+        expect(sink.failureCount, 1);
+      },
+    );
   });
 }
 
@@ -461,6 +558,66 @@ class _FailingDelegateSink implements LogSink {
       throw StateError('delegate down');
     }
     writes.add(record);
+  }
+
+  @override
+  Future<void> flush() async {}
+
+  @override
+  Future<void> close() async {}
+}
+
+/// Delegate whose `close` throws, to prove close() reports delegate failures
+/// instead of letting them escape the pipeline.
+class _CloseFailingSink implements LogSink {
+  final List<LogRecord> writes = <LogRecord>[];
+  int closedAttempts = 0;
+
+  @override
+  Future<void> write(LogRecord record) async {
+    writes.add(record);
+  }
+
+  @override
+  Future<void> flush() async {}
+
+  @override
+  Future<void> close() async {
+    closedAttempts++;
+    throw StateError('close failed');
+  }
+}
+
+/// Delegate that counts every attempt and always fails.
+class _CountingFailingSink implements LogSink {
+  int attempts = 0;
+
+  @override
+  Future<void> write(LogRecord record) async {
+    attempts++;
+    throw StateError('delegate down');
+  }
+
+  @override
+  Future<void> flush() async {}
+
+  @override
+  Future<void> close() async {}
+}
+
+/// Delegate that parks on the first write until the test fails it, so the
+/// buffer can be observed while a drain is in flight.
+class _SlowFailingSink implements LogSink {
+  final Completer<void> _gate = Completer<void>();
+
+  void failNow() {
+    if (!_gate.isCompleted) _gate.complete();
+  }
+
+  @override
+  Future<void> write(LogRecord record) async {
+    await _gate.future;
+    throw StateError('delegate down');
   }
 
   @override

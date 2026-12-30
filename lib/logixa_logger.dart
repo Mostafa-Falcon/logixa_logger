@@ -8,6 +8,7 @@ export 'src/log_level.dart';
 export 'src/log_multi_sink.dart';
 export 'src/log_record.dart';
 export 'src/log_redactor.dart';
+export 'src/log_retry_policy.dart';
 export 'src/log_sink.dart';
 export 'src/log_sink_types.dart';
 export 'src/log_telemetry_bridge.dart';

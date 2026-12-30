@@ -48,6 +48,10 @@ class LogRedactor {
     r'((?:password|secret|token|api[_-]?key|anon[_-]?key)\s*[:=]\s*)([^\s,;]+)',
     caseSensitive: false,
   );
+  // Hoisted out of `_normalizeKey` so key normalization does not allocate a
+  // fresh `RegExp` on every field of every record (it runs on the hot path of
+  // every log call).
+  static final RegExp _nonAlphanumeric = RegExp('[^a-z0-9]');
 
   /// Returns a redacted copy of [record].
   ///
@@ -127,5 +131,5 @@ class LogRedactor {
   }
 
   static String _normalizeKey(String key) =>
-      key.toLowerCase().replaceAll(RegExp('[^a-z0-9]'), '');
+      key.toLowerCase().replaceAll(_nonAlphanumeric, '');
 }
