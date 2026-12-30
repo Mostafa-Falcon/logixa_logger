@@ -41,6 +41,20 @@ void main() {
         expect(rec.error.toString(), isNot(contains('eyJ')));
       },
     );
+
+    test('redacts quoted multi-word secrets and query-delimited secrets completely', () {
+      final redactor = LogRedactor();
+      final out = redactor.redactString(
+        'password="my secret value" & token=\'tok with space\' & passphrase=alpha&ok=1',
+      );
+      expect(out, isNot(contains('my secret')));
+      expect(out, isNot(contains('tok with space')));
+      expect(out, isNot(contains('alpha')));
+      expect(out, contains('password=[REDACTED]'));
+      expect(out, contains('token=[REDACTED]'));
+      expect(out, contains('passphrase=[REDACTED]'));
+      expect(out, contains('ok=1'));
+    });
   });
 
   group('LogPipeline & Sinks', () {

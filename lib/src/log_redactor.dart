@@ -45,7 +45,7 @@ class LogRedactor {
     r'\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b',
   );
   static final RegExp _inlineSecretPattern = RegExp(
-    r'((?:password|secret|token|api[_-]?key|anon[_-]?key)\s*[:=]\s*)([^\s,;]+)',
+    r'((?:password|secret|token|api[_-]?key|anon[_-]?key|passphrase|authorization)\s*[:=]\s*)(?:"[^"]*"|\x27[^\x27]*\x27|[^\s,;&]+)',
     caseSensitive: false,
   );
   // Hoisted out of `_normalizeKey` so key normalization does not allocate a
