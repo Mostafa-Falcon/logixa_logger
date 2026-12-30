@@ -104,5 +104,58 @@ void main() {
         );
       },
     );
+
+    test(
+      '100k burst logging keeps memory bounded and isolates failing sinks',
+      () async {
+        final memory = MemoryLogSink(capacity: 250);
+        final buffered = AsyncBufferedLogSink(
+          memory,
+          maxBufferSize: 500,
+          flushInterval: Duration.zero,
+        );
+        final throwingSink = _FailingStressSink();
+        var droppedEvents = 0;
+
+        final pipeline = LogPipeline(
+          sinks: [throwingSink, buffered],
+          maxQueueSize: 500,
+          onDroppedRecord: (_) => droppedEvents++,
+        );
+        final log = pipeline.module('burst');
+
+        for (var i = 0; i < 100000; i++) {
+          log.info('msg-$i', context: <String, Object?>{'i': i});
+        }
+
+        await pipeline.flush();
+        await pipeline.dispose();
+
+        // Bounded ring buffers prevent unbounded memory growth under 100k load.
+        expect(memory.records.length, lessThanOrEqualTo(250));
+        expect(buffered.bufferedCount, 0);
+        expect(pipeline.stats.accepted, 100000);
+        expect(droppedEvents, pipeline.stats.dropped);
+        expect(pipeline.stats.dropped, 99500);
+        expect(buffered.writtenCount, 500);
+        expect(throwingSink.attempts, 500);
+      },
+    );
   });
+}
+
+class _FailingStressSink implements LogSink {
+  int attempts = 0;
+
+  @override
+  void write(LogRecord record) {
+    attempts++;
+    throw StateError('disk full');
+  }
+
+  @override
+  Future<void> flush() async {}
+
+  @override
+  Future<void> close() async {}
 }
