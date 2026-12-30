@@ -55,6 +55,36 @@ void main() {
       expect(out, contains('passphrase=[REDACTED]'));
       expect(out, contains('ok=1'));
     });
+
+    test('redacts every default sensitive key in free-form messages', () {
+      final redactor = LogRedactor();
+      final input = [
+        'cookie=session_secret_123',
+        'otp=123456',
+        'private_key=some_private_value',
+        'pin=1234',
+        'cvv=987',
+        'Authorization: "Bearer abc.def.ghi"',
+        'Set-Cookie: sessionid=abc123; Path=/; HttpOnly',
+        'https://example.test?token=tok_query_1&otp=654321&ok=yes',
+      ].join(' | ');
+
+      final out = redactor.redactString(input);
+      for (final secret in [
+        'session_secret_123',
+        '123456',
+        'some_private_value',
+        '1234',
+        '987',
+        'abc.def.ghi',
+        'sessionid=abc123',
+        'tok_query_1',
+        '654321',
+      ]) {
+        expect(out, isNot(contains(secret)), reason: secret);
+      }
+      expect(out, contains('ok=yes'));
+    });
   });
 
   group('LogPipeline & Sinks', () {
